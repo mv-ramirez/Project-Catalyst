@@ -2124,6 +2124,7 @@ def _s3_obj_to_item(obj: dict) -> dict:
         "deliverable_code":   tags["deliverable_code"],
         "project":            None,
         "client_name":        tags["client_name"],
+        "folder_id":          None,   # only Forge knows its folders (tag_overrides)
     }
 
 
@@ -2398,6 +2399,7 @@ def _download_and_vectorize_s3(objects: list[dict], logger: logging.Logger = Non
             "deliverable_code": item.get("deliverable_code"),
             "project":          item.get("project"),
             "client_name":      item.get("client_name"),
+            "folder_id":        item.get("folder_id"),
         }
 
         print(f"[{idx}/{len(objects)}] ── {key} ({item['size']})")
@@ -2815,6 +2817,7 @@ class _TagOverrides(BaseModel):
     deliverable_code: str | None = Field(None, description="Overrides the deliverable rowId, e.g. 'B10'.")
     project:          str | None = Field(None, description="Scopes these chunks to a project. Null = global reference material.")
     client_name:      str | None = Field(None, description="Overrides the client derived from a Layer3 template path, e.g. 'ABB Files'.")
+    folder_id:        str | None = Field(None, description="The Forge Brain folder (TB_BRAIN_FOLDERS.ID) the file sits in. Never derived from the key: Forge sends it.")
 
     def as_overrides(self) -> dict:
         return {
@@ -2823,6 +2826,7 @@ class _TagOverrides(BaseModel):
             "deliverable_code": self.deliverable_code,
             "project":          self.project,
             "client_name":      self.client_name,
+            "folder_id":        self.folder_id,
         }
 
 

@@ -122,12 +122,14 @@ def _require_legacy_for_ddl(operation: str) -> None:
 
 
 # Retrieval filter tags. Carried on the chunk and vector tables so a similarity
-# search can restrict candidates before ranking.
-TAG_COLUMNS = ("layer", "layer_category", "deliverable_code", "project", "client_name")
+# search can restrict candidates before ranking. folder_id is the Forge Brain
+# folder (TB_BRAIN_FOLDERS.ID) a file sits in; Forge sends it, as only Forge knows
+# its folders, and searches only the folders a project uses.
+TAG_COLUMNS = ("layer", "layer_category", "deliverable_code", "project", "client_name", "folder_id")
 
 # Optional tag columns that may or may not exist in legacy tables.
 # source comes first because it's inserted as a positional arg before _tags_of().
-_OPTIONAL_TAG_COL_NAMES = ("source", "layer", "layer_category", "deliverable_code", "project", "client_name")
+_OPTIONAL_TAG_COL_NAMES = ("source", "layer", "layer_category", "deliverable_code", "project", "client_name", "folder_id")
 
 
 def _optional_tag_cols(cur, table: str) -> tuple:
@@ -142,7 +144,7 @@ def _optional_tag_cols(cur, table: str) -> tuple:
         cur.execute(
             "SELECT COLUMN_NAME FROM SYS.TABLE_COLUMNS "
             "WHERE SCHEMA_NAME = CURRENT_SCHEMA AND TABLE_NAME = ? "
-            "AND UPPER(COLUMN_NAME) IN ('SOURCE','LAYER','LAYER_CATEGORY','DELIVERABLE_CODE','PROJECT','CLIENT_NAME')",
+            "AND UPPER(COLUMN_NAME) IN ('SOURCE','LAYER','LAYER_CATEGORY','DELIVERABLE_CODE','PROJECT','CLIENT_NAME','FOLDER_ID')",
             (key,)
         )
         _col_cache[key] = frozenset(r[0].lower() for r in cur.fetchall())
@@ -152,7 +154,7 @@ def _optional_tag_cols(cur, table: str) -> tuple:
 
 def _tag_values(item: dict, parent, source: str, opt_cols: tuple) -> tuple:
     """Return tag values in the same order as opt_cols, for dynamic UPSERTs."""
-    tags = _tags_of(item, parent)   # (layer, layer_category, deliverable_code, project, client_name)
+    tags = _tags_of(item, parent)   # (layer, layer_category, deliverable_code, project, client_name, folder_id)
     mapping = {
         "source":           source,
         "layer":            tags[0],
@@ -160,6 +162,7 @@ def _tag_values(item: dict, parent, source: str, opt_cols: tuple) -> tuple:
         "deliverable_code": tags[2],
         "project":          tags[3],
         "client_name":      tags[4],
+        "folder_id":        tags[5],
     }
     return tuple(mapping[c] for c in opt_cols)
 
@@ -1070,7 +1073,7 @@ def backfill_hdi(table_key: str = None) -> dict:
 
 # ── Retag ─────────────────────────────────────────────────────────────────────
 
-_RETAG_VALID_COLS = frozenset(("source", "layer", "layer_category", "deliverable_code", "project", "client_name"))
+_RETAG_VALID_COLS = frozenset(_OPTIONAL_TAG_COL_NAMES)
 
 
 def _get_matching_item_ids(cur, tables: dict, filter_spec: dict) -> list:
@@ -1109,11 +1112,7 @@ def retag_items(filter_spec: dict, tags: dict, table_set_name: str = "hdi") -> d
     if invalid:
         raise ValueError(f"Invalid tag columns: {sorted(invalid)}. Valid: {sorted(_RETAG_VALID_COLS)}")
 
-    tag_pairs = [
-        (c, tags[c])
-        for c in ("source", "layer", "layer_category", "deliverable_code", "project", "client_name")
-        if c in tags
-    ]
+    tag_pairs = [(c, tags[c]) for c in _OPTIONAL_TAG_COL_NAMES if c in tags]
     sets_to_update = (
         [("legacy", LEGACY_TABLES), ("hdi", HDI_TABLES)]
         if table_set_name == "both"
@@ -1266,7 +1265,31 @@ def backup_to_s3(s3_dir: str, include_vectors: bool = True) -> dict:
 # the column name goes into the SQL text, so it must never come from user input.
 # `source` lives on the vector table too, so every one of these is a single-table
 # predicate and restricts the candidate set before COSINE_SIMILARITY is evaluated.
-FILTERABLE = ("layer", "layer_category", "deliverable_code", "project", "source", "client_name")
+FILTERABLE = ("layer", "layer_category", "deliverable_code", "project", "source", "client_name", "folder_id")
+
+
+def _folder_id_select(cur) -> str:
+    """v.folder_id when the vector table has the column, else NULL, so reads keep
+    working against a table set whose FOLDER_ID hasn't been added yet."""
+    return "v.folder_id" if "folder_id" in _optional_tag_cols(cur, T_VECTORS) else "CAST(NULL AS NVARCHAR(36))"
+
+
+def _chunk_row(row, score) -> dict:
+    """One result row of query() / fetch_chunks(), in their shared column order."""
+    return {
+        "item_id":          row[0],
+        "filename":         row[1],
+        "chunk_id":         row[2],
+        "chunk_data":       row[3],
+        "layer":            row[4],
+        "layer_category":   row[5],
+        "deliverable_code": row[6],
+        "project":          row[7],
+        "source":           row[8],
+        "client_name":      row[9],
+        "folder_id":        row[10],
+        "score":            score,
+    }
 
 
 def _build_filters(filters: dict) -> tuple:
@@ -1282,6 +1305,11 @@ def _build_filters(filters: dict) -> tuple:
 
     clauses, params = [], []
     for col, value in filters.items():
+        # folder_id lists the folders a project may read: an empty list is "none of
+        # them", never "any", or a project with no folders would read everything.
+        if col == "folder_id" and isinstance(value, (list, tuple, set)) and not [v for v in value if v not in (None, "")]:
+            clauses.append("1 = 0")
+            continue
         if value is None or value == [] or value == "":
             continue
         if col not in FILTERABLE:
@@ -1330,6 +1358,7 @@ def query(vector: list, top_k: int = 5, filters: dict = None, min_score: float =
                     COALESCE(sp.filename, s3.filename, v.filename) AS filename,
                     v.chunk_id, c.chunk_data,
                     v.layer, v.layer_category, v.deliverable_code, v.project, v.source, v.client_name,
+                    {_folder_id_select(cur)} AS folder_id,
                     COSINE_SIMILARITY(v.vector_data, TO_REAL_VECTOR(?)) AS score
                 FROM {_t(T_VECTORS)} v
                 JOIN {_t(T_TEXT_CHUNKS)} c ON v.item_id = c.item_id AND v.chunk_id = c.chunk_id
@@ -1339,22 +1368,7 @@ def query(vector: list, top_k: int = 5, filters: dict = None, min_score: float =
             ) WHERE 1 = 1{score_filter}
             ORDER BY score DESC
         """, tuple(params))
-        return [
-            {
-                "item_id":          row[0],
-                "filename":         row[1],
-                "chunk_id":         row[2],
-                "chunk_data":       row[3],
-                "layer":            row[4],
-                "layer_category":   row[5],
-                "deliverable_code": row[6],
-                "project":          row[7],
-                "source":           row[8],
-                "client_name":      row[9],
-                "score":            float(row[10]),
-            }
-            for row in cur.fetchall()
-        ]
+        return [_chunk_row(row, float(row[11])) for row in cur.fetchall()]
     finally:
         cur.close()
 
@@ -1379,7 +1393,8 @@ def fetch_chunks(filters: dict, limit: int = 500) -> list:
                 v.item_id,
                 COALESCE(sp.filename, s3.filename, v.filename) AS filename,
                 v.chunk_id, c.chunk_data,
-                v.layer, v.layer_category, v.deliverable_code, v.project, v.source, v.client_name
+                v.layer, v.layer_category, v.deliverable_code, v.project, v.source, v.client_name,
+                {_folder_id_select(cur)} AS folder_id
             FROM {_t(T_VECTORS)} v
             JOIN {_t(T_TEXT_CHUNKS)} c ON v.item_id = c.item_id AND v.chunk_id = c.chunk_id
             LEFT JOIN {_t(T_SP_FILES)} sp ON v.item_id = sp.item_id
@@ -1387,22 +1402,7 @@ def fetch_chunks(filters: dict, limit: int = 500) -> list:
             {where}
             ORDER BY filename, v.chunk_id
         """, tuple(params))
-        return [
-            {
-                "item_id":          row[0],
-                "filename":         row[1],
-                "chunk_id":         row[2],
-                "chunk_data":       row[3],
-                "layer":            row[4],
-                "layer_category":   row[5],
-                "deliverable_code": row[6],
-                "project":          row[7],
-                "source":           row[8],
-                "client_name":      row[9],
-                "score":            None,
-            }
-            for row in cur.fetchall()
-        ]
+        return [_chunk_row(row, None) for row in cur.fetchall()]
     finally:
         cur.close()
 
@@ -1815,6 +1815,8 @@ class QueryRequest(BaseModel):
         None, description="Project the chunk is scoped to. Null for global reference material.")
     source:           str | list[str] | None = Field(
         None, description="Ingest source: 'sharepoint' or 's3'.")
+    folder_id:        str | list[str] | None = Field(
+        None, description="Forge Brain folders (TB_BRAIN_FOLDERS.ID) to search. An empty list matches nothing.")
 
     min_score: float | None = Field(
         None, ge=-1.0, le=1.0,
@@ -1827,6 +1829,7 @@ class QueryRequest(BaseModel):
             "deliverable_code": self.deliverable_code,
             "project":          self.project,
             "source":           self.source,
+            "folder_id":        self.folder_id,
         }
 
 
@@ -1840,6 +1843,7 @@ class ChunkFetchRequest(BaseModel):
     deliverable_code: str | list[str] | None = Field(None, description="Deliverable rowId, e.g. 'B10'.")
     project:          str | list[str] | None = Field(None, description="Project scope.")
     source:           str | list[str] | None = Field(None, description="Ingest source.")
+    folder_id:        str | list[str] | None = Field(None, description="Forge Brain folders. An empty list matches nothing.")
     limit:            int = Field(500, ge=1, le=5000, description="Max chunks returned.")
 
     def as_filters(self) -> dict:
@@ -1849,7 +1853,14 @@ class ChunkFetchRequest(BaseModel):
             "deliverable_code": self.deliverable_code,
             "project":          self.project,
             "source":           self.source,
+            "folder_id":        self.folder_id,
         }
+
+
+def _applied_filters(filters: dict) -> dict:
+    """The filters a response reports as applied. folder_id is kept even when empty,
+    so a caller can tell a folder-filtered search from one that ignored the filter."""
+    return {k: v for k, v in filters.items() if v not in (None, "", []) or (k == "folder_id" and v == [])}
 
 
 class SqlRequest(BaseModel):
@@ -1915,7 +1926,7 @@ def db_query(req: QueryRequest):
         results = query(vector, top_k=req.top_k, filters=filters, min_score=req.min_score)
         return {
             "query":     req.text,
-            "filters":   {k: v for k, v in filters.items() if v not in (None, "", [])},
+            "filters":   _applied_filters(filters),
             "min_score": req.min_score,
             "table_set": BRAIN_READ_SET,
             "count":     len(results),
@@ -1940,7 +1951,7 @@ def db_fetch_chunks(req: ChunkFetchRequest):
     try:
         results = fetch_chunks(filters, limit=req.limit)
         return {
-            "filters":   {k: v for k, v in filters.items() if v not in (None, "", [])},
+            "filters":   _applied_filters(filters),
             "table_set": BRAIN_READ_SET,
             "count":     len(results),
             "results":   results,
